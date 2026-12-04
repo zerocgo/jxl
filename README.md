@@ -5,7 +5,7 @@
 
 Zero-`cgo` Go bindings for [`jxl-oxide`](https://github.com/tirr-c/jxl-oxide) powered by [`scarf`](https://github.com/ekesti/scarf).
 
-Probes and decodes JPEG XL images (still and animated, grayscale, RGB, RGBA, and CMYK) to RGBA8 buffers or `*image.NRGBA` with `CGO_ENABLED=0` across 64-bit `linux`, `darwin`, and `windows` (`amd64` and `arm64`).
+Probes and decodes JPEG XL images (still and animated, grayscale, RGB, RGBA, Display-P3, AdobeRGB, CMYK, and wide-gamut ICC profiles) with pure-Rust [`moxcms`](https://github.com/awxkee/moxcms) color management (zero C `lcms2` dependency) into RGBA8 buffers or `*image.NRGBA` with `CGO_ENABLED=0` across 64-bit `linux`, `darwin`, and `windows` (`amd64` and `arm64`).
 
 #### Usage
 
@@ -14,6 +14,16 @@ go get github.com/zerocgo/jxl
 ```
 
 ```go
+// Register with Go stdlib image.Decode / image.DecodeConfig
+// (supports both raw codestreams and ISOBMFF containers):
+jxl.RegisterFormat()
+stdImg, format, err := image.Decode(bytes.NewReader(jxlBytes))
+if err != nil {
+	log.Fatal(err)
+}
+_, _ = stdImg, format
+
+// Probe metadata or decode directly from bytes / io.Reader:
 info, err := jxl.Probe(jxlBytes)
 if err != nil {
 	log.Fatal(err)
@@ -24,7 +34,16 @@ if err != nil {
 	log.Fatal(err)
 }
 
-// Decode once and render keyframes directly into caller-allocated slices:
+// Non-blocking cancellable async decode with context.Context:
+ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+defer cancel()
+asyncRgba, err := jxl.DecodeRgbaAsync(ctx, jxlBytes)
+if err != nil {
+	log.Fatal(err)
+}
+defer asyncRgba.Close()
+
+// Decode once and render full keyframes or cropped regions directly into caller slices:
 dec, err := jxl.ImageDecode(jxlBytes)
 if err != nil {
 	log.Fatal(err)
@@ -39,9 +58,16 @@ for i := range dec.Info().FrameCount {
 	}
 	_ = frame.DurationMs
 }
+
+crop := jxl.CropRegion{X: 0, Y: 0, Width: 64, Height: 64}
+cropped, err := dec.RenderCroppedNRGBA(0, crop)
+if err != nil {
+	log.Fatal(err)
+}
+_ = cropped
 ```
 
-For zero-copy reads backed by Rust memory, call `jxl.DecodeRgba(data)` or `dec.RenderRgba(frameIndex)` to receive a `*runtime.OwnedBytes` view, or `dec.RenderRgbaInto(frameIndex, dst)` to render directly into a Go slice.
+For zero-copy reads backed by Rust memory, call `jxl.DecodeRgba(data)`, `jxl.DecodeRgbaAsync(ctx, data)`, `dec.RenderRgba(frameIndex)`, or `dec.RenderCroppedRgba(frameIndex, crop)` to receive a `*runtime.OwnedBytes` view, or `dec.RenderRgbaInto` / `dec.RenderCroppedRgbaInto` to render directly into a Go slice.
 
 ### License
 

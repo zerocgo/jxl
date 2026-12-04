@@ -30,8 +30,8 @@ func TestGeneratedABIContract(t *testing.T) {
 	}
 
 	layouts := lib.PodLayouts()
-	if len(layouts) != 2 {
-		t.Fatalf("pod layout count = %d, want 2", len(layouts))
+	if len(layouts) != 3 {
+		t.Fatalf("pod layout count = %d, want 3", len(layouts))
 	}
 	{
 		var v ImageInfo
@@ -52,6 +52,17 @@ func TestGeneratedABIContract(t *testing.T) {
 			{Name: "height", Offset: unsafe.Offsetof(v.Height)},
 			{Name: "byte_len", Offset: unsafe.Offsetof(v.ByteLen)},
 			{Name: "duration_ms", Offset: unsafe.Offsetof(v.DurationMs)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	{
+		var v CropRegion
+		if err := scarf.VerifyPodLayout(layouts[2], "CropRegion", unsafe.Sizeof(v), unsafe.Alignof(v), []scarf.ExpectedFieldOffset{
+			{Name: "x", Offset: unsafe.Offsetof(v.X)},
+			{Name: "y", Offset: unsafe.Offsetof(v.Y)},
+			{Name: "width", Offset: unsafe.Offsetof(v.Width)},
+			{Name: "height", Offset: unsafe.Offsetof(v.Height)},
 		}); err != nil {
 			t.Fatal(err)
 		}

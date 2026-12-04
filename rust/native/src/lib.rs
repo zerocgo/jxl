@@ -1,11 +1,85 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::thread;
+
+struct OffloadState<T> {
+    result: Option<T>,
+    waker: Option<Waker>,
+}
+
+struct OffloadFuture<F, T> {
+    job: Option<F>,
+    state: Arc<Mutex<OffloadState<T>>>,
+}
+
+impl<F, T> Unpin for OffloadFuture<F, T> {}
+
+impl<F, T> OffloadFuture<F, T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    fn new(job: F) -> Self {
+        Self {
+            job: Some(job),
+            state: Arc::new(Mutex::new(OffloadState {
+                result: None,
+                waker: None,
+            })),
+        }
+    }
+}
+
+impl<F, T> Future for OffloadFuture<F, T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    type Output = T;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(value) = state.result.take() {
+                return Poll::Ready(value);
+            }
+            state.waker = Some(cx.waker().clone());
+        }
+
+        if let Some(job) = self.job.take() {
+            let state = Arc::clone(&self.state);
+            thread::spawn(move || {
+                let value = job();
+                let waker = {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.result = Some(value);
+                    guard.waker.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            });
+        }
+
+        Poll::Pending
+    }
+}
+
 #[allow(clippy::needless_pass_by_value)]
 #[scarf::bridge]
 pub mod jxl {
     use std::io::Cursor;
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
-    use jxl_oxide::{ImageStream, JxlImage, PixelFormat};
+    use jxl_oxide::color::ColourEncoding;
+    use jxl_oxide::{
+        CropInfo, EnumColourEncoding, ImageStream, JxlImage, Moxcms, PixelFormat, RenderingIntent,
+    };
     use scarf::OwnedBytes;
+
+    use super::OffloadFuture;
 
     #[scarf(pod)]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,12 +100,35 @@ pub mod jxl {
         pub duration_ms: u32,
     }
 
+    #[scarf(pod)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CropRegion {
+        pub x: u32,
+        pub y: u32,
+        pub width: u32,
+        pub height: u32,
+    }
+
     #[scarf(export)]
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum JxlError {
         Decode(String),
-        FrameOutOfRange { frame: usize, count: usize },
-        BufferTooSmall { need: usize, got: usize },
+        FrameOutOfRange {
+            frame: usize,
+            count: usize,
+        },
+        BufferTooSmall {
+            need: usize,
+            got: usize,
+        },
+        InvalidCrop {
+            x: u32,
+            y: u32,
+            width: u32,
+            height: u32,
+            image_width: u32,
+            image_height: u32,
+        },
     }
 
     #[scarf(object)]
@@ -45,7 +142,7 @@ pub mod jxl {
     }
 
     fn decode_jxl(data: &[u8]) -> Result<JxlImage, JxlError> {
-        let image = JxlImage::builder()
+        let mut image = JxlImage::builder()
             .read(Cursor::new(data))
             .map_err(|e| JxlError::Decode(e.to_string()))?;
         if image.num_loaded_keyframes() == 0 {
@@ -53,6 +150,20 @@ pub mod jxl {
                 "image contains no complete frames".to_string(),
             ));
         }
+
+        // Pure-Rust ICC color management via moxcms so Display-P3, AdobeRGB,
+        // CMYK, and wide-gamut ICC JXL images decode accurately to sRGB.
+        image.set_cms(Moxcms);
+        let intent = match &image.image_header().metadata.colour_encoding {
+            ColourEncoding::Enum(encoding) => encoding.rendering_intent,
+            ColourEncoding::IccProfile(_) => RenderingIntent::Relative,
+        };
+        if image.pixel_format().is_grayscale() {
+            image.request_color_encoding(EnumColourEncoding::gray_srgb(intent));
+        } else {
+            image.request_color_encoding(EnumColourEncoding::srgb(intent));
+        }
+
         Ok(image)
     }
 
@@ -75,6 +186,30 @@ pub mod jxl {
                     "image dimensions {width}x{height} overflow RGBA buffer"
                 ))
             })
+    }
+
+    fn validate_crop(
+        crop: CropRegion,
+        image_width: u32,
+        image_height: u32,
+    ) -> Result<(), JxlError> {
+        let x_end = crop.x.checked_add(crop.width);
+        let y_end = crop.y.checked_add(crop.height);
+        let valid = crop.width > 0
+            && crop.height > 0
+            && x_end.is_some_and(|end| end <= image_width)
+            && y_end.is_some_and(|end| end <= image_height);
+        if !valid {
+            return Err(JxlError::InvalidCrop {
+                x: crop.x,
+                y: crop.y,
+                width: crop.width,
+                height: crop.height,
+                image_width,
+                image_height,
+            });
+        }
+        Ok(())
     }
 
     fn frame_duration_ms(image: &JxlImage, duration_ticks: u32) -> u32 {
@@ -220,9 +355,11 @@ pub mod jxl {
         }
     }
 
-    fn render_frame_rgba_into(
+    fn render_frame_region_rgba_into(
         image: &JxlImage,
         frame_index: usize,
+        expected_w: u32,
+        expected_h: u32,
         dst: &mut [u8],
     ) -> Result<FrameInfo, JxlError> {
         let count = image.num_loaded_keyframes();
@@ -233,9 +370,7 @@ pub mod jxl {
             });
         }
 
-        let width = image.width();
-        let height = image.height();
-        let byte_len = checked_rgba_layout(width, height)?;
+        let byte_len = checked_rgba_layout(expected_w, expected_h)?;
         if dst.len() < byte_len {
             return Err(JxlError::BufferTooSmall {
                 need: byte_len,
@@ -274,6 +409,56 @@ pub mod jxl {
             byte_len: render_byte_len,
             duration_ms: frame_duration_ms(image, render.duration()),
         })
+    }
+
+    fn render_frame_rgba_into(
+        image: &JxlImage,
+        frame_index: usize,
+        dst: &mut [u8],
+    ) -> Result<FrameInfo, JxlError> {
+        render_frame_region_rgba_into(image, frame_index, image.width(), image.height(), dst)
+    }
+
+    fn render_cropped_frame_rgba_into(
+        image: &mut JxlImage,
+        frame_index: usize,
+        crop: CropRegion,
+        dst: &mut [u8],
+    ) -> Result<FrameInfo, JxlError> {
+        let count = image.num_loaded_keyframes();
+        if frame_index >= count {
+            return Err(JxlError::FrameOutOfRange {
+                frame: frame_index,
+                count,
+            });
+        }
+        validate_crop(crop, image.width(), image.height())?;
+
+        let byte_len = checked_rgba_layout(crop.width, crop.height)?;
+        if dst.len() < byte_len {
+            return Err(JxlError::BufferTooSmall {
+                need: byte_len,
+                got: dst.len(),
+            });
+        }
+
+        let prev_region = image.current_image_region();
+        let crop_info = CropInfo {
+            width: crop.width,
+            height: crop.height,
+            left: crop.x,
+            top: crop.y,
+        };
+        let changed = prev_region != crop_info;
+        if changed {
+            image.set_image_region(crop_info);
+        }
+        let result =
+            render_frame_region_rgba_into(image, frame_index, crop.width, crop.height, dst);
+        if changed {
+            image.set_image_region(prev_region);
+        }
+        result
     }
 
     impl Image {
@@ -319,6 +504,38 @@ pub mod jxl {
             let image = self.lock_inner();
             render_frame_rgba_into(&image, frame_index, dst)
         }
+
+        #[scarf(export)]
+        pub fn render_cropped_rgba(
+            &self,
+            frame_index: usize,
+            crop: CropRegion,
+        ) -> Result<OwnedBytes, JxlError> {
+            let mut image = self.lock_inner();
+            let count = image.num_loaded_keyframes();
+            if frame_index >= count {
+                return Err(JxlError::FrameOutOfRange {
+                    frame: frame_index,
+                    count,
+                });
+            }
+            validate_crop(crop, image.width(), image.height())?;
+            let byte_len = checked_rgba_layout(crop.width, crop.height)?;
+            let mut buf = vec![0u8; byte_len];
+            render_cropped_frame_rgba_into(&mut image, frame_index, crop, &mut buf)?;
+            Ok(OwnedBytes::new(buf))
+        }
+
+        #[scarf(export)]
+        pub fn render_cropped_rgba_into(
+            &self,
+            frame_index: usize,
+            crop: CropRegion,
+            dst: &mut [u8],
+        ) -> Result<FrameInfo, JxlError> {
+            let mut image = self.lock_inner();
+            render_cropped_frame_rgba_into(&mut image, frame_index, crop, dst)
+        }
     }
 
     #[scarf(export)]
@@ -331,11 +548,21 @@ pub mod jxl {
     pub fn decode_rgba(data: &[u8]) -> Result<OwnedBytes, JxlError> {
         Image::decode(data)?.render_rgba(0)
     }
+
+    #[scarf(export)]
+    pub async fn decode_rgba_async(data: Vec<u8>) -> Result<OwnedBytes, JxlError> {
+        OffloadFuture::new(move || decode_rgba(&data)).await
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::jxl::{Image, JxlError, decode_rgba, probe};
+    use std::future::Future;
+    use std::pin::pin;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    use super::jxl::{CropRegion, Image, JxlError, decode_rgba, decode_rgba_async, probe};
 
     // Valid minimal JXL codestream from jxl-oxide's own test fixture.
     const SAMPLE_JXL: &[u8] = &[
@@ -343,6 +570,50 @@ mod tests {
         0x3c, 0xb6, 0x3a, 0x51, 0xfe, 0x00, 0x47, 0x1e, 0xa0, 0x85, 0xb8, 0x27, 0x1a, 0x48, 0x45,
         0x84, 0x1b, 0x71, 0x4f, 0xa8, 0x3e, 0x8e, 0x30, 0x03, 0x92, 0x84, 0x01,
     ];
+
+    fn wrap_isobmff(codestream: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + 20 + 8 + codestream.len());
+        out.extend_from_slice(b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a");
+        out.extend_from_slice(b"\x00\x00\x00\x14ftypjxl \x00\x00\x00\x00jxl ");
+        let box_len = (8 + codestream.len()) as u32;
+        out.extend_from_slice(&box_len.to_be_bytes());
+        out.extend_from_slice(b"jxlc");
+        out.extend_from_slice(codestream);
+        out
+    }
+
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        struct Notify {
+            ready: Mutex<bool>,
+            cvar: Condvar,
+        }
+        impl Wake for Notify {
+            fn wake(self: Arc<Self>) {
+                let mut ready = self.ready.lock().unwrap();
+                *ready = true;
+                self.cvar.notify_one();
+            }
+        }
+        let notify = Arc::new(Notify {
+            ready: Mutex::new(false),
+            cvar: Condvar::new(),
+        });
+        let waker = Waker::from(Arc::clone(&notify));
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = pin!(fut);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(val) => return val,
+                Poll::Pending => {
+                    let mut ready = notify.ready.lock().unwrap();
+                    while !*ready {
+                        ready = notify.cvar.wait(ready).unwrap();
+                    }
+                    *ready = false;
+                }
+            }
+        }
+    }
 
     #[test]
     fn probes_and_decodes_sample_jxl() {
@@ -366,6 +637,57 @@ mod tests {
         assert_eq!(frame_info.byte_len, expected_len);
         assert_eq!(frame_info.duration_ms, 0);
         assert_eq!(dst.as_slice(), &rgba[..]);
+
+        // ISOBMFF container decodes identically
+        let container = wrap_isobmff(SAMPLE_JXL);
+        assert_eq!(probe(&container).unwrap(), info);
+        assert_eq!(&decode_rgba(&container).unwrap()[..], &rgba[..]);
+    }
+
+    #[test]
+    fn cropped_decode_matches_full_image_subrect() {
+        let img = Image::decode(SAMPLE_JXL).unwrap();
+        let info = img.info();
+        let full = img.render_rgba(0).unwrap();
+
+        let crop = CropRegion {
+            x: 1.min(info.width.saturating_sub(1)),
+            y: 1.min(info.height.saturating_sub(1)),
+            width: (info.width / 2).max(1),
+            height: (info.height / 2).max(1),
+        };
+        let crop_bytes = (crop.width as usize) * (crop.height as usize) * 4;
+        let mut dst = vec![0u8; crop_bytes];
+        let frame_info = img.render_cropped_rgba_into(0, crop, &mut dst).unwrap();
+        assert_eq!(frame_info.width, crop.width);
+        assert_eq!(frame_info.height, crop.height);
+        assert_eq!(frame_info.byte_len, crop_bytes);
+
+        let owned_crop = img.render_cropped_rgba(0, crop).unwrap();
+        assert_eq!(dst.as_slice(), &owned_crop[..]);
+
+        for row in 0..crop.height as usize {
+            let src_start =
+                (((crop.y as usize) + row) * (info.width as usize) + (crop.x as usize)) * 4;
+            let src_end = src_start + (crop.width as usize) * 4;
+            let dst_start = row * (crop.width as usize) * 4;
+            let dst_end = dst_start + (crop.width as usize) * 4;
+            assert_eq!(&dst[dst_start..dst_end], &full[src_start..src_end]);
+        }
+
+        // Subsequent full-frame render still returns the entire image.
+        let after = img.render_rgba(0).unwrap();
+        assert_eq!(&after[..], &full[..]);
+    }
+
+    #[test]
+    fn async_decode_matches_sync_decode() {
+        let expected = decode_rgba(SAMPLE_JXL).unwrap();
+        let got = block_on(decode_rgba_async(SAMPLE_JXL.to_vec())).unwrap();
+        assert_eq!(&got[..], &expected[..]);
+
+        let err = block_on(decode_rgba_async(b"not a jxl".to_vec()));
+        assert!(matches!(err, Err(JxlError::Decode(_))));
     }
 
     #[test]
@@ -389,6 +711,57 @@ mod tests {
             img.render_rgba(2),
             Err(JxlError::FrameOutOfRange { frame: 2, count: 1 })
         ));
+
+        // Invalid crop regions: zero size, out of bounds, u32 overflow
+        for bad_crop in [
+            CropRegion {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 1,
+            },
+            CropRegion {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 0,
+            },
+            CropRegion {
+                x: info.width,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            CropRegion {
+                x: 0,
+                y: info.height,
+                width: 1,
+                height: 1,
+            },
+            CropRegion {
+                x: u32::MAX,
+                y: 0,
+                width: 2,
+                height: 1,
+            },
+        ] {
+            let err = img.render_cropped_rgba_into(0, bad_crop, &mut vec![0u8; need]);
+            assert_eq!(
+                err,
+                Err(JxlError::InvalidCrop {
+                    x: bad_crop.x,
+                    y: bad_crop.y,
+                    width: bad_crop.width,
+                    height: bad_crop.height,
+                    image_width: info.width,
+                    image_height: info.height,
+                })
+            );
+            assert!(matches!(
+                img.render_cropped_rgba(0, bad_crop),
+                Err(JxlError::InvalidCrop { .. })
+            ));
+        }
 
         assert!(matches!(probe(b"not a jxl"), Err(JxlError::Decode(_))));
         assert!(matches!(
