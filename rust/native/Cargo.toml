@@ -1,0 +1,18 @@
+[package]
+name = "zerocgo-jxl"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+name = "zerocgo_jxl"
+
+[dependencies]
+jxl-oxide.workspace = true
+scarf.workspace = true
+
+[lints]
+workspace = true
