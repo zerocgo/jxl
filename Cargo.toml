@@ -13,7 +13,7 @@ license = "MIT"
 
 [workspace.dependencies]
 jxl-oxide = { version = "0.12", features = ["moxcms"] }
-scarf = { git = "https://github.com/ekesti/scarf", rev = "2dcade6" }
+scarf = { git = "https://github.com/ekesti/scarf", rev = "f65b122" }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

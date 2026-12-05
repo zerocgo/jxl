@@ -67,7 +67,7 @@ if err != nil {
 _ = cropped
 ```
 
-For zero-copy reads backed by Rust memory, call `jxl.DecodeRgba(data)`, `jxl.DecodeRgbaAsync(ctx, data)`, `dec.RenderRgba(frameIndex)`, or `dec.RenderCroppedRgba(frameIndex, crop)` to receive a `*runtime.OwnedBytes` view, or `dec.RenderRgbaInto` / `dec.RenderCroppedRgbaInto` to render directly into a Go slice.
+For zero-copy reads backed by Rust memory, call `jxl.DecodeRgba(data)`, `jxl.DecodeRgbaAsync(ctx, data)`, `dec.RenderRgba(frameIndex)`, or `dec.RenderCroppedRgba(frameIndex, crop)` to receive a `*scarf.OwnedBytes` view, or `dec.RenderRgbaInto` / `dec.RenderCroppedRgbaInto` to render directly into a Go slice.
 
 ### License
 

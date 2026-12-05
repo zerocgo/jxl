@@ -10,7 +10,7 @@ import (
 	"os"
 	"testing"
 
-	scarf "github.com/ekesti/scarf/runtime"
+	"github.com/ekesti/scarf"
 )
 
 // Minimal valid JPEG XL codestream from jxl-oxide's own fixture.
