@@ -69,6 +69,16 @@ _ = cropped
 
 For zero-copy reads backed by Rust memory, call `jxl.DecodeRgba(data)`, `jxl.DecodeRgbaAsync(ctx, data)`, `dec.RenderRgba(frameIndex)`, or `dec.RenderCroppedRgba(frameIndex, crop)` to receive a `*scarf.OwnedBytes` view, or `dec.RenderRgbaInto` / `dec.RenderCroppedRgbaInto` to render directly into a Go slice.
 
+#### Benchmarks
+
+Measured on Linux `amd64` (Ryzen 7 PRO 8840HS, Go 1.27.3 `CGO_ENABLED=0`, release `cdylib` with `lto = "fat"`, reproducible via `just bench`):
+
+| Workload | Time/op | Go Heap Allocs |
+| --- | ---: | ---: |
+| `Probe` JXL header | `1.52 µs` | `0 B` (`0 allocs`) |
+| `Image.RenderRgbaInto` (decoded handle) | `497 µs` | `0 B` (`0 allocs`) |
+| `ImageDecode` + `RenderRgbaInto` | `4.93 ms` | `123 B` (`5 allocs`) |
+
 ### License
 
 [MIT](LICENSE). Made by [Ray](https://github.com/so1ve) & [Ekesti Labs](https://github.com/ekesti) with ♥️
